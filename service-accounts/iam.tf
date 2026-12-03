@@ -38,9 +38,6 @@ resource "google_storage_bucket_iam_member" "state_prefix" {
   condition {
     title       = "state-prefix-${each.key}"
     description = "Only this repo's state prefix"
-    expression  = <<-EOT
-      resource.name.startsWith("projects/_/buckets/${var.state_bucket_name}/objects/${each.value.state_prefix}") ||
-      resource.name == "projects/_/buckets/${var.state_bucket_name}"
-    EOT
+    expression  = "resource.name.startsWith(\"projects/_/buckets/${var.state_bucket_name}/objects/${each.value.state_prefix}\") || resource.name == \"projects/_/buckets/${var.state_bucket_name}\""
   }
 }

@@ -11,7 +11,7 @@ variable "project_id" {
 variable "region" {
   description = "Region for the Terraform state bucket."
   type        = string
- 
+
 }
 
 variable "state_bucket_name" {
@@ -31,16 +31,16 @@ variable "state_bucket_name" {
 variable "state_bucket_location" {
   description = "Location for the state bucket . Immutable after creation."
   type        = string
-  
+
 }
 
 variable "labels" {
   description = "Common labels applied to every resource via provider default_labels."
-  type        = map(string) 
+  type        = map(string)
 }
 
 variable "required_apis" {
   description = "List of required APIs to enable in the project."
-  type        = set(string)   
+  type        = set(string)
 }
      
