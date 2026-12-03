@@ -2,7 +2,7 @@
 #
 # Plan/apply pipeline for the three bootstrap roots.
 #
-#   Pull request to main  -> fmt, validate, plan (core -> service-accounts -> workload-identity)
+#   Pull request to main  -> fmt, validate, plan on EVERY PR (required status checks)
 #                            plan posted as a PR comment + job summary. Never applies.
 #   Push to main (merge)  -> plan again, save plan files, then ONE apply job that waits
 #                            for approval in the "bootstrap-apply" environment and applies
@@ -15,12 +15,6 @@ name: Terraform bootstrap
 on:
   pull_request:
     branches: [main]
-    paths:
-      - "core/**"
-      - "service-accounts/**"
-      - "workload-identity/**"
-      - ".github/workflows/terraform.yml"
-      - "!**/*.md"
   push:
     branches: [main]
     paths:
