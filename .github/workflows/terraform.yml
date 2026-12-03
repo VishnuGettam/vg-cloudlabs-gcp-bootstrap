@@ -1,0 +1,188 @@
+# .github/workflows/terraform.yml
+#
+# Plan/apply pipeline for the three bootstrap roots.
+#
+#   Pull request to main  -> fmt, validate, plan (core -> service-accounts -> workload-identity)
+#                            plan posted as a PR comment + job summary. Never applies.
+#   Push to main (merge)  -> plan again, save plan files, then ONE apply job that waits
+#                            for approval in the "bootstrap-apply" environment and applies
+#                            the saved plans in order. Roots without changes are skipped.
+#
+# Auth: GitHub OIDC -> Workload Identity Federation -> svc-tf-bootstrap (no keys).
+
+name: Terraform bootstrap
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "service-accounts/**"
+      - "workload-identity/**"
+      - ".github/workflows/terraform.yml"
+      - "!**/*.md"
+  push:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "service-accounts/**"
+      - "workload-identity/**"
+      - ".github/workflows/terraform.yml"
+      - "!**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write       # OIDC token for WIF
+  pull-requests: write  # plan comments on PRs
+
+concurrency:
+  group: bootstrap-terraform   # shared with the smoke test: one run at a time
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_VERSION: "1.16.1" # must satisfy required_version "~> 1.16"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  plan:
+    name: Plan ${{ matrix.root }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      max-parallel: 1 # keep the apply order: core -> service-accounts -> workload-identity
+      matrix:
+        root: [core, service-accounts, workload-identity]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_EMAIL }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform init
+        run: terraform -chdir=${{ matrix.root }} init "-backend-config=backend.hcl"
+
+      - name: Terraform fmt check
+        run: terraform -chdir=${{ matrix.root }} fmt -check -recursive
+
+      - name: Terraform validate
+        run: terraform -chdir=${{ matrix.root }} validate -no-color
+
+      - name: Terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform -chdir=${{ matrix.root }} plan -detailed-exitcode -no-color -lock-timeout=5m -out=tfplan
+          code=$?
+          set -e
+          if [ "$code" -eq 1 ]; then
+            echo "::error::${{ matrix.root }}: plan failed"
+            exit 1
+          fi
+          if [ "$code" -eq 2 ]; then
+            echo "changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changes=false" >> "$GITHUB_OUTPUT"
+          fi
+          terraform -chdir=${{ matrix.root }} show -no-color tfplan > "${{ matrix.root }}/plan.txt"
+
+      - name: Plan summary
+        run: |
+          {
+            echo "### \`${{ matrix.root }}\` – changes: **${{ steps.plan.outputs.changes }}**"
+            echo '```'
+            tail -c 60000 "${{ matrix.root }}/plan.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "#### Terraform plan – \`${{ matrix.root }}\`"
+            echo
+            echo "Changes: **${{ steps.plan.outputs.changes }}**"
+            echo
+            echo "<details><summary>Show plan</summary>"
+            echo
+            echo '```'
+            tail -c 60000 "${{ matrix.root }}/plan.txt"
+            echo '```'
+            echo "</details>"
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" --body-file comment.md
+
+      - name: Upload plan for apply
+        if: github.event_name != 'pull_request' && steps.plan.outputs.changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.root }}
+          path: ${{ matrix.root }}/tfplan
+          retention-days: 3
+
+  # ---------------------------------------------------------------------------
+  apply:
+    name: Apply (approval required)
+    needs: plan
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: bootstrap-apply # pauses here until you approve
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_EMAIL }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Download saved plans
+        uses: actions/download-artifact@v4
+        continue-on-error: true # no artifacts = nothing changed
+        with:
+          pattern: tfplan-*
+          path: plans
+
+      - name: Apply saved plans in order
+        run: |
+          set -euo pipefail
+          applied=0
+          for root in core service-accounts workload-identity; do
+            plan="plans/tfplan-${root}/tfplan"
+            if [ -f "$plan" ]; then
+              echo "::group::Apply ${root}"
+              terraform -chdir="${root}" init "-backend-config=backend.hcl"
+              cp "$plan" "${root}/tfplan"
+              terraform -chdir="${root}" apply -no-color -lock-timeout=5m tfplan
+              echo "::endgroup::"
+              applied=$((applied + 1))
+              echo "- \`${root}\`: applied" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "${root}: no changes – skipped"
+              echo "- \`${root}\`: no changes" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          echo "Applied ${applied} root(s)."
