@@ -1,0 +1,10 @@
+# FIRST RUN ONLY (Phase 1 of the bootstrap runbook in workflow.md).
+#
+# Copy to backend_override.tf to make Terraform use local state while the
+# state bucket does not exist yet. Terraform's override mechanism replaces the
+# gcs backend in backend.tf without editing it. backend_override.tf is
+# gitignored (*_override.tf) and must be deleted before Phase 2 (state migration).
+
+terraform {
+  backend "local" {}
+}
