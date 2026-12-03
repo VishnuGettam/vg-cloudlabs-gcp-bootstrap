@@ -10,7 +10,7 @@ Run from the **repository root** in PowerShell, as the operator `admin@vg-cloudl
 | State prefix | `terraform/bootstrap/workload-identity` |
 | Creates | 1 WIF pool, 1 GitHub OIDC provider, 1 `workloadIdentityUser` binding per repo |
 | Depends on | `core/` (IAM, STS, IAM Credentials APIs) and `service-accounts/` (SAs exist, `service_accounts` output) |
-| Run by | Operator laptop first; GitHub Actions (as `svc-tf-bootstrap`) afterwards |
+| Run by | Operator laptop first; GitHub Actions as `svc-tf-bootstrap` (OIDC verified by the smoke test on 2026-12-03) |
 
 > Run the steps **one at a time** and review every `plan` before applying.
 > This root is the **last** of the three bootstrap roots. Apply order: `core` → `service-accounts` → `workload-identity`.
@@ -202,6 +202,15 @@ gh variable list --repo VishnuGettam/vg-cloudlabs-gcp-bootstrap
 
 Set the identity and access variables once those repos exist on GitHub.
 
+**Checking the identity inside a workflow:** `google-github-actions/auth` points gcloud at a credentials file, so `gcloud auth list` shows *No credentialed accounts* even when auth works. Ask Google instead:
+
+```bash
+TOKEN=$(gcloud auth print-access-token)
+curl -s "https://oauth2.googleapis.com/tokeninfo?access_token=${TOKEN}" | jq -r '.email'
+```
+
+This forces the full exchange (GitHub OIDC → STS → impersonation) and prints the service account the token belongs to.
+
 **Minimum workflow settings** for any repo using these variables:
 
 ```yaml
@@ -210,7 +219,7 @@ permissions:
   id-token: write   # required: without it GitHub issues no OIDC token
 
 steps:
-  - uses: actions/checkout@v4
+  - uses: actions/checkout@v5
   - uses: google-github-actions/auth@v3
     with:
       workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
@@ -253,6 +262,8 @@ A key in `github_repositories` that doesn't exist in the `service_accounts` outp
 | Pipeline: `Permission 'iam.serviceAccounts.getAccessToken' denied` | No `wif_user` binding for that repo on that SA; check the repo name in `github_repositories` |
 | Pipeline: `403` right after apply | IAM propagation can take up to ~5 minutes; retry before debugging |
 | Pipeline: `403` on state | That SA's `state_prefix` in `service-accounts/` doesn't match the backend prefix |
+| Pipeline: `gcloud auth list` shows *No credentialed accounts* | Expected with `auth@v3` (credential-file override) – verify with `tokeninfo` (section 5) |
+| `workflow_dispatch` workflow can't be triggered | The workflow file must exist on the default branch (`main`) |
 
 ## Break-glass
 
@@ -270,5 +281,5 @@ If WIF breaks and the pipeline is locked out, recover from the operator laptop a
 ## Next
 
 GitHub Actions for `vg-cloudlabs-gcp-bootstrap`:
-1. Smoke test: authenticate, then run `terraform plan` on `core/`, which must show **No changes**.
-2. Full workflow: plan all three roots on pull requests; apply them in order on `main` behind a GitHub environment with required approval.
+1. ✅ Smoke test (`.github/workflows/oidc-smoke-test.yml`) – passed on 2026-12-03: identity verified, `core`, `service-accounts` and `workload-identity` plan with **no changes**.
+2. Full workflow: plan all three roots on pull requests; apply them in order on `main` behind the `bootstrap-apply` environment with required approval.

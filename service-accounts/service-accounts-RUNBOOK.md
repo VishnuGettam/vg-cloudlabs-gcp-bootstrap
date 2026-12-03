@@ -6,12 +6,12 @@ Run from the **repository root** in PowerShell, as the operator `admin@vg-cloudl
 | Item | Value |
 | --- | --- |
 | Project | `alpha-dev-514516` |
-| Folder | `Sandbox-OU` (`folders/<sandbox-ou-id>`) |
+| Folder | `Sandbox-OU` (`folders/825808304433`) |
 | State bucket | `alpha-dev-514516-tfstate-euw2` (created by `core/`) |
 | State prefix | `terraform/bootstrap/service-accounts` |
 | Creates | 3 pipeline service accounts (one per repo) + their role grants |
 | Depends on | `core/` applied (APIs enabled, bucket exists) |
-| Run by | Operator laptop first; GitHub Actions after `workload-identity/` is done |
+| Run by | Operator laptop first; GitHub Actions as `svc-tf-bootstrap` (OIDC verified by the smoke test on 2026-12-03) |
 
 > Run the steps **one at a time** and review every `plan` before applying.
 > **No org-level grants:** everything is scoped to the project or the `Sandbox-OU` folder.
@@ -54,14 +54,14 @@ Folder roles are inherited by every project in `Sandbox-OU`, including future on
 
 | File | What it holds |
 | --- | --- |
-| `versions.tf` | Terraform `~> 1.17`, Google provider `~> 8.0` |
+| `versions.tf` | Terraform `~> 1.16`, Google provider `~> 8.0` |
 | `providers.tf` | Provider with project, region and `default_labels` |
 | `backend.tf` | Empty `gcs` backend |
 | `backend.hcl` | Bucket and prefix for this root |
 | `variables.tf` | Phase 1: `project_id`, `region`, `labels`, `service_accounts`. Phase 2: `folder_id`, `sa_roles`, `state_bucket_name`. No defaults |
 | `terraform.tfvars` | All values for this environment |
 | `service_accounts.tf` | `google_service_account.pipeline` (`for_each`, `prevent_destroy`) |
-| `iam.tf` | Project, folder and prefix-scoped bucket grants |
+| `iam.tf` | Project, folder and prefix-scoped bucket grants. The bucket condition `expression` is kept on **one line** (see Troubleshooting) |
 | `outputs.tf` | `service_accounts` map: `email` and `name` per key |
 
 ---
@@ -139,8 +139,13 @@ Remove-Item service-accounts\tfplan -ErrorAction SilentlyContinue
 GCP IAM cannot grant this Workspace/Cloud Identity admin role, so it is done once in the Admin console:
 
 1. Sign in to **admin.google.com** as `admin@vg-cloudlabs.in` (super admin).
-2. Go to **Account → Admin roles → Groups Admin**.
-3. Assign the role to `svc-iam-grp-creator@alpha-dev-514516.iam.gserviceaccount.com`.
+2. Go to **Account → Admin roles → Groups Admin → Admins**.
+3. Click **Assign service accounts**, add `svc-iam-grp-creator@alpha-dev-514516.iam.gserviceaccount.com`, then **Assign role**.
+4. Check it is listed with Type `Service account`, scope `All organizational units`, expiration `Never`.
+
+The change can take a few minutes (occasionally up to an hour) to take effect.
+
+**Record:** Groups Admin assigned to `svc-iam-grp-creator` on 2026-12-03 – scope: all OUs, no expiry.
 
 ---
 
@@ -157,8 +162,8 @@ gcloud projects get-iam-policy alpha-dev-514516 `
   --filter="bindings.members:svc-" `
   --format="table(bindings.role,bindings.members)"
 
-# Folder roles (replace with the real folder number)
-gcloud resource-manager folders get-iam-policy <sandbox-ou-number> `
+# Folder roles (Sandbox-OU)
+gcloud resource-manager folders get-iam-policy 825808304433 `
   --flatten="bindings[].members" `
   --filter="bindings.members:svc-" `
   --format="table(bindings.role,bindings.members)"
@@ -216,6 +221,8 @@ Removing a role from `sa_roles` revokes only that grant; `_iam_member` resources
 | Plan wants to destroy an SA | A key or `account_id` changed – revert it |
 | `403` on apply | Re-run authentication and `set-quota-project`; operator needs folder IAM rights on `Sandbox-OU` |
 | Pipeline later gets `403` on state | SA's `state_prefix` doesn't match the repo's backend prefix |
+| Plan wants to **replace** `state_prefix` bindings and the only diff in `condition.expression` is a line break | CRLF vs LF: a multi-line heredoc applied from Windows differs from the same file checked out on Linux CI. Keep IAM condition expressions on **one line** (or wrap with `replace(..., "\r", "")`). Fixed on 2026-12-03 by replacing the 3 bindings once from the operator laptop |
+| `bucket = "b/<name>" -> "<name>"` in a plan | Provider ID format only; disappears once the binding is (re)created |
 
 ## Do not
 
@@ -224,7 +231,9 @@ Removing a role from `sa_roles` revokes only that grant; `_iam_member` resources
 - Commit or share `*.tfstate*`, `tfplan` or `.terraform/`.
 - Edit service accounts or their roles in the console – change tfvars instead.
 - Use `_iam_binding` or `_iam_policy` resources – they can remove other people's access.
+- Use multi-line heredocs for values sent to GCP verbatim (IAM condition expressions) – line endings differ between Windows and CI.
 
 ## Next
 
-`workload-identity/` root (pool, provider, repo → SA bindings), then GitHub Actions.
+`workload-identity/` root is applied and the OIDC smoke test passes for all three roots.
+Next: the plan/apply pipeline – plan on pull requests, apply on `main` behind the `bootstrap-apply` environment.

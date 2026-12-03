@@ -1,6 +1,6 @@
 # Core stack – Runbook
 
-Operator runbook for the **`core/`** root of `vg-cloudlabs-bootstrap`.
+Operator runbook for the **`core/`** root of `vg-cloudlabs-gcp-bootstrap`.
 Run from the **repository root** in PowerShell, as the operator `admin@vg-cloudlabs.in`.
 
 | Item | Value |
@@ -9,7 +9,7 @@ Run from the **repository root** in PowerShell, as the operator `admin@vg-cloudl
 | State bucket | `alpha-dev-514516-tfstate-euw2` (`EUROPE-WEST2`) |
 | State prefix | `terraform/bootstrap/core` |
 | Creates | 7 APIs + 1 state bucket |
-| Run by | Operator laptop (first run). GitHub Actions takes over after all three bootstrap roots exist. |
+| Run by | Operator laptop (first run). Afterwards GitHub Actions as `svc-tf-bootstrap` (OIDC verified by the smoke test on 2026-12-03) |
 
 > Run the steps **one at a time**. Stop and review after every `plan`.
 
@@ -17,7 +17,7 @@ Run from the **repository root** in PowerShell, as the operator `admin@vg-cloudl
 
 ## 0. Prerequisites
 
-- Terraform `~> 1.17` → `terraform version`
+- Terraform `~> 1.16` → `terraform version`
 - Google Cloud CLI → `gcloud version`
 - Operator account with org/project admin rights
 - `serviceusage` and `cloudresourcemanager` APIs already enabled on the project
@@ -114,11 +114,29 @@ gcloud storage buckets describe gs://alpha-dev-514516-tfstate-euw2 `
 | `lifecycle_config` | 2 rules: keep 10 noncurrent versions, delete noncurrent after 90 days |
 | `labels` | `managed_by`, `environment`, `owner`, `purpose` |
 
+**APIs managed by this root** (from `required_apis` in `terraform.tfvars`):
+
+| API | Why |
+|---|---|
+| `iam.googleapis.com` | Service accounts and IAM roles |
+| `sts.googleapis.com` | Exchanges GitHub OIDC tokens (WIF) |
+| `iamcredentials.googleapis.com` | Service-account impersonation |
+| `cloudresourcemanager.googleapis.com` | Project and folder IAM |
+| `cloudidentity.googleapis.com` | Google Groups (identity repo) |
+| `serviceusage.googleapis.com` | Enable and disable APIs |
+| `storage.googleapis.com` | Terraform state bucket |
+
+```powershell
+gcloud services list --enabled --project=alpha-dev-514516
+```
+
+The list also shows APIs Google enables by default on every new project (BigQuery, Logging, Monitoring, Datastore, …). They are not managed by Terraform and cost nothing unless used.
+
 ---
 
 ## 5. Day-2 changes
 
-All later changes to `core/` go through **plan → review → apply** on the GCS backend (no override file).
+All later changes to `core/` go through a **pull request**: the pipeline plans on the PR and applies after merge to `main`. The commands below are for break-glass runs from the operator laptop only (no override file).
 
 | Change | Where | Expected plan |
 |---|---|---|
@@ -127,7 +145,7 @@ All later changes to `core/` go through **plan → review → apply** on the GCS
 | Remove an API from the list | `terraform.tfvars` | `1 to destroy` – API stays **enabled** in GCP (`disable_on_destroy = false`); Terraform only stops managing it |
 
 ```powershell
-terraform -chdir=core init -backend-config=backend.hcl
+terraform -chdir=core init "-backend-config=backend.hcl"
 terraform -chdir=core plan -out tfplan
 terraform -chdir=core apply tfplan
 ```
@@ -154,6 +172,11 @@ terraform -chdir=core apply tfplan
 | `409` bucket name already exists | Bucket names are global – pick a new region suffix or name |
 | Plan wants to destroy the bucket | Stop. `prevent_destroy` blocks it – check `state_bucket_location` and bucket name |
 | Credentials expired | Re-run section 1 |
+| `No positional arguments are expected` | PowerShell split an unquoted argument containing a dot – quote it: `"-backend-config=backend.hcl"` |
+| `An Application Control policy has blocked this file` (provider `.exe`) | Windows Smart App Control / WDAC blocks the provider binary – run Terraform from WSL2 or Cloud Shell |
+| `for_each` … `list of string` | `required_apis` must be `set(string)` |
+| CI: `fmt -check` fails | Run `terraform fmt -recursive` locally and commit |
+| Many APIs enabled that Terraform didn't enable | Google's default APIs for new projects – expected |
 
 ---
 
@@ -166,4 +189,5 @@ terraform -chdir=core apply tfplan
 
 ## Next
 
-`service-accounts/` → `workload-identity/` → GitHub Actions.
+All three bootstrap roots are applied and the OIDC smoke test plans `core` with no changes.
+Next: the plan/apply pipeline – plan on pull requests, apply on `main` behind the `bootstrap-apply` environment.
