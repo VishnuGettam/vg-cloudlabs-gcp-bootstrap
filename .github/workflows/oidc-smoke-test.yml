@@ -44,12 +44,12 @@ jobs:
 
       - name: Show active identity
         run: |
+          TOKEN=$(gcloud auth print-access-token)
+          ACTIVE=$(curl -s "https://oauth2.googleapis.com/tokeninfo?access_token=${TOKEN}" | jq -r '.email')
           echo "Expected SA : ${{ vars.GCP_SA_EMAIL }}"
-          gcloud auth list
-          ACTIVE=$(gcloud config get-value account 2>/dev/null)
           echo "Active SA   : ${ACTIVE}"
           if [ "${ACTIVE}" != "${{ vars.GCP_SA_EMAIL }}" ]; then
-            echo "::error::Active account does not match GCP_SA_EMAIL"
+            echo "::error::Token identity does not match GCP_SA_EMAIL"
             exit 1
           fi
 
