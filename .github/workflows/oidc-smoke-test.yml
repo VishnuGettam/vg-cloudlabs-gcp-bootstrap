@@ -1,0 +1,105 @@
+# .github/workflows/oidc-smoke-test.yml
+#
+# Smoke test for the bootstrap pipeline identity.
+# Proves that GitHub Actions can:
+#   1. get an OIDC token from GitHub,
+#   2. exchange it through Workload Identity Federation,
+#   3. impersonate svc-tf-bootstrap,
+#   4. read every bootstrap state prefix and plan all three roots with NO changes.
+#
+# Read-only: it never applies. Run it manually from the Actions tab or with:
+#   gh workflow run oidc-smoke-test.yml --repo VishnuGettam/vg-cloudlabs-gcp-bootstrap
+
+name: OIDC smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # required: without it GitHub issues no OIDC token
+
+concurrency:
+  group: bootstrap-terraform
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  whoami:
+    name: Authenticate and check identity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_EMAIL }}
+
+      - name: Show active identity
+        run: |
+          echo "Expected SA : ${{ vars.GCP_SA_EMAIL }}"
+          gcloud auth list
+          ACTIVE=$(gcloud config get-value account 2>/dev/null)
+          echo "Active SA   : ${ACTIVE}"
+          if [ "${ACTIVE}" != "${{ vars.GCP_SA_EMAIL }}" ]; then
+            echo "::error::Active account does not match GCP_SA_EMAIL"
+            exit 1
+          fi
+
+      - name: Check state bucket access (own prefix only)
+        run: |
+          gcloud storage ls gs://alpha-dev-514516-tfstate-euw2/terraform/bootstrap/
+
+  plan:
+    name: Plan ${{ matrix.root }} (expect no changes)
+    needs: whoami
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1 # same order as apply: core -> service-accounts -> workload-identity
+      matrix:
+        root: [core, service-accounts, workload-identity]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_EMAIL }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.16.1" # must satisfy required_version "~> 1.16"
+          terraform_wrapper: false
+
+      - name: Terraform init
+        run: terraform -chdir=${{ matrix.root }} init "-backend-config=backend.hcl"
+
+      - name: Terraform fmt check
+        run: terraform -chdir=${{ matrix.root }} fmt -check -recursive
+
+      - name: Terraform validate
+        run: terraform -chdir=${{ matrix.root }} validate
+
+      - name: Terraform plan (must show no changes)
+        run: |
+          set +e
+          terraform -chdir=${{ matrix.root }} plan -detailed-exitcode -no-color
+          code=$?
+          set -e
+          case $code in
+            0) echo "✅ ${{ matrix.root }}: no changes – pipeline sees the same state as the operator" ;;
+            2) echo "::error::${{ matrix.root }}: plan shows changes – investigate before enabling apply"; exit 1 ;;
+            *) echo "::error::${{ matrix.root }}: plan failed (exit $code)"; exit $code ;;
+          esac
